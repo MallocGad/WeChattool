@@ -84,32 +84,6 @@ static NSDictionary *get_cached_message(int64_t msgId) {
 }
 
 // ============================================================
-// Hook: 拦截消息添加（用于缓存）
-// ============================================================
-
-// MessageService / MessageData 的消息添加方法
-// 类名和方法名因版本而异，这里用通用的 swizzle 模式
-
-static void swizzle_method(Class cls, SEL original, SEL replacement) {
-    Method origMethod = class_getInstanceMethod(cls, original);
-    Method replMethod = class_getInstanceMethod(cls, replacement);
-    if (!origMethod || !replMethod) return;
-
-    BOOL added = class_addMethod(cls,
-                                 original,
-                                 method_getImplementation(replMethod),
-                                 method_getTypeEncoding(replMethod));
-    if (added) {
-        class_replaceMethod(cls,
-                            replacement,
-                            method_getImplementation(origMethod),
-                            method_getTypeEncoding(origMethod));
-    } else {
-        method_exchangeImplementations(origMethod, replMethod);
-    }
-}
-
-// ============================================================
 // Hook: 拦截撤回消息
 // ============================================================
 
