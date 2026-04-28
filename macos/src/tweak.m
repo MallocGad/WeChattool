@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import "notify.h"
 #include "../../shared/db/storage.h"
 #include "../../shared/model/message.h"
@@ -49,8 +50,71 @@ static NSString *extract_replace_msg(NSString *xml) {
     return [xml substringWithRange:NSMakeRange(from, end.location - from)];
 }
 
+static id safe_value_for_keys(id obj, NSArray<NSString *> *keys) {
+    if (!obj) return nil;
+
+    for (NSString *key in keys) {
+        @try {
+            id value = nil;
+            SEL getter = NSSelectorFromString(key);
+            if ([obj respondsToSelector:getter]) {
+                value = ((id (*)(id, SEL))objc_msgSend)(obj, getter);
+            } else if ([obj respondsToSelector:@selector(valueForKey:)]) {
+                value = [obj valueForKey:key];
+            }
+            if (value && value != (id)[NSNull null]) return value;
+        } @catch (__unused NSException *e) {
+            continue;
+        }
+    }
+
+    return nil;
+}
+
+static NSString *string_from_object(id obj) {
+    if (!obj || obj == (id)[NSNull null]) return nil;
+    if ([obj isKindOfClass:[NSString class]]) return obj;
+    if ([obj isKindOfClass:[NSData class]]) {
+        return [[NSString alloc] initWithData:obj encoding:NSUTF8StringEncoding];
+    }
+
+    id stringValue = safe_value_for_keys(obj, @[@"string", @"msgContent", @"content"]);
+    if ([stringValue isKindOfClass:[NSString class]]) return stringValue;
+
+    if ([obj respondsToSelector:@selector(description)]) {
+        return [obj description];
+    }
+
+    return nil;
+}
+
+static NSString *revoke_xml_from_object(id obj) {
+    NSString *text = string_from_object(obj);
+    if ([text containsString:@"revokemsg"]) return text;
+
+    id content = safe_value_for_keys(obj, @[@"msgContent", @"content", @"m_nsContent"]);
+    text = string_from_object(content);
+    if ([text containsString:@"revokemsg"]) return text;
+
+    return nil;
+}
+
+static int int_from_object(id obj, int fallback) {
+    if (!obj || obj == (id)[NSNull null]) return fallback;
+    if ([obj respondsToSelector:@selector(intValue)]) return [obj intValue];
+    if ([obj respondsToSelector:@selector(integerValue)]) return (int)[obj integerValue];
+    return fallback;
+}
+
+static int64_t int64_from_object(id obj, int64_t fallback) {
+    if (!obj || obj == (id)[NSNull null]) return fallback;
+    if ([obj respondsToSelector:@selector(longLongValue)]) return [obj longLongValue];
+    if ([obj respondsToSelector:@selector(integerValue)]) return [obj integerValue];
+    return fallback;
+}
+
 // ============================================================
-// 消息缓存：保存最近的消息用于撤回时查找原文
+// 微信内部消息访问 + 消息缓存兜底
 // ============================================================
 
 static NSMutableDictionary<NSNumber *, NSDictionary *> *messageCache = nil;
@@ -83,6 +147,172 @@ static NSDictionary *get_cached_message(int64_t msgId) {
     return messageCache[@(msgId)];
 }
 
+static id wechat_service(NSString *className) {
+    Class centerClass = NSClassFromString(@"MMServiceCenter");
+    Class serviceClass = NSClassFromString(className);
+    if (!centerClass || !serviceClass) return nil;
+
+    SEL defaultCenterSel = NSSelectorFromString(@"defaultCenter");
+    SEL getServiceSel = NSSelectorFromString(@"getService:");
+    if (![centerClass respondsToSelector:defaultCenterSel]) return nil;
+
+    id center = ((id (*)(id, SEL))objc_msgSend)(centerClass, defaultCenterSel);
+    if (!center || ![center respondsToSelector:getServiceSel]) return nil;
+
+    return ((id (*)(id, SEL, Class))objc_msgSend)(center, getServiceSel, serviceClass);
+}
+
+static id query_original_message(NSString *session, int64_t svrId) {
+    if (!session.length || svrId <= 0) return nil;
+
+    NSArray *services = @[@"FFProcessReqsvrZZ", @"MessageService"];
+    SEL getMsgDataSel = NSSelectorFromString(@"GetMsgData:svrId:");
+
+    for (NSString *serviceName in services) {
+        id service = wechat_service(serviceName);
+        if (!service || ![service respondsToSelector:getMsgDataSel]) continue;
+
+        @try {
+            id msg = ((id (*)(id, SEL, id, long long))objc_msgSend)(service, getMsgDataSel, session, (long long)svrId);
+            if (msg) {
+                NSLog(@"[WechatTools] 通过 %@ 反查到原消息: %@", serviceName, msg);
+                return msg;
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[WechatTools] %@ GetMsgData 失败: %@", serviceName, e);
+        }
+    }
+
+    return nil;
+}
+
+static NSString *message_real_content(id msgData) {
+    id content = nil;
+    @try {
+        SEL realContentSel = NSSelectorFromString(@"getRealMessageContent");
+        if ([msgData respondsToSelector:realContentSel]) {
+            content = ((id (*)(id, SEL))objc_msgSend)(msgData, realContentSel);
+        }
+    } @catch (__unused NSException *e) {
+        content = nil;
+    }
+
+    if (!content) {
+        content = safe_value_for_keys(msgData, @[@"msgContent", @"content", @"m_nsContent"]);
+    }
+
+    return string_from_object(content);
+}
+
+static int message_type(id msgData) {
+    id type = safe_value_for_keys(msgData, @[@"messageType", @"msgType", @"m_uiMessageType"]);
+    return int_from_object(type, 1);
+}
+
+static int64_t message_create_time(id msgData) {
+    id ts = safe_value_for_keys(msgData, @[@"msgCreateTime", @"createTime", @"m_uiCreateTime"]);
+    return int64_from_object(ts, (int64_t)[[NSDate date] timeIntervalSince1970]);
+}
+
+static NSString *message_sender(id msgData) {
+    return string_from_object(safe_value_for_keys(msgData, @[
+        @"fromUsrName", @"fromUserName", @"m_nsFromUsr", @"m_nsRealChatUsr", @"sender"
+    ]));
+}
+
+static NSString *message_sender_name(id msgData) {
+    return string_from_object(safe_value_for_keys(msgData, @[
+        @"groupChatSenderDisplayName", @"senderDisplayName", @"displayName", @"nickName", @"senderName"
+    ]));
+}
+
+static NSString *message_chat_id(id msgData, NSString *fallbackSession) {
+    NSString *chatId = string_from_object(safe_value_for_keys(msgData, @[
+        @"toUsrName", @"toUserName", @"m_nsToUsr", @"chatName"
+    ]));
+    return chatId.length ? chatId : fallbackSession;
+}
+
+static NSString *type_placeholder(id msgData, int msgType) {
+    @try {
+        if ([msgData respondsToSelector:NSSelectorFromString(@"isCustomEmojiMsg")] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(msgData, NSSelectorFromString(@"isCustomEmojiMsg"))) return @"[表情]";
+        if ([msgData respondsToSelector:NSSelectorFromString(@"isImgMsg")] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(msgData, NSSelectorFromString(@"isImgMsg"))) return @"[图片]";
+        if ([msgData respondsToSelector:NSSelectorFromString(@"isVideoMsg")] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(msgData, NSSelectorFromString(@"isVideoMsg"))) return @"[视频]";
+        if ([msgData respondsToSelector:NSSelectorFromString(@"isVoiceMsg")] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(msgData, NSSelectorFromString(@"isVoiceMsg"))) return @"[语音]";
+    } @catch (__unused NSException *e) {
+    }
+
+    switch (msgType) {
+        case 3: return @"[图片]";
+        case 34: return @"[语音]";
+        case 43: return @"[视频]";
+        case 47: return @"[表情]";
+        case 49: return @"[文件/链接]";
+        default: return @"[非文本消息]";
+    }
+}
+
+static NSString *display_sender(NSString *senderName, NSString *sender) {
+    if (senderName.length) return senderName;
+    if (sender.length) return sender;
+    return @"未知";
+}
+
+static NSString *notice_content(NSString *senderName, NSString *sender, NSString *content, NSString *placeholder) {
+    NSString *name = display_sender(senderName, sender);
+    NSString *body = content.length ? content : (placeholder.length ? placeholder : @"[无法获取]");
+    return [NSString stringWithFormat:@"[防撤回] %@ 撤回了一条消息: %@", name, body];
+}
+
+static void add_local_notice(NSString *session, id originalMsg, NSString *noticeText) {
+    if (!session.length || !noticeText.length) return;
+
+    id service = wechat_service(@"MessageService");
+    if (!service) service = wechat_service(@"FFProcessReqsvrZZ");
+    if (!service || ![service respondsToSelector:NSSelectorFromString(@"AddLocalMsg:msgData:")]) return;
+
+    Class messageDataClass = NSClassFromString(@"MessageData");
+    if (!messageDataClass) return;
+
+    @try {
+        id localMsg = nil;
+        SEL initWithMsgTypeSel = NSSelectorFromString(@"initWithMsgType:");
+        if ([messageDataClass instancesRespondToSelector:initWithMsgTypeSel]) {
+            localMsg = ((id (*)(id, SEL, int))objc_msgSend)([messageDataClass alloc], initWithMsgTypeSel, 10000);
+        } else {
+            localMsg = [[messageDataClass alloc] init];
+        }
+        if (!localMsg) return;
+
+        NSString *from = string_from_object(safe_value_for_keys(originalMsg, @[@"toUsrName", @"toUserName", @"m_nsToUsr"])) ?: session;
+        NSString *to = string_from_object(safe_value_for_keys(originalMsg, @[@"fromUsrName", @"fromUserName", @"m_nsFromUsr"])) ?: session;
+
+        SEL setFromSel = NSSelectorFromString(@"setFromUsrName:");
+        SEL setToSel = NSSelectorFromString(@"setToUsrName:");
+        SEL setStatusSel = NSSelectorFromString(@"setMsgStatus:");
+        SEL setContentSel = NSSelectorFromString(@"setMsgContent:");
+        SEL setTimeSel = NSSelectorFromString(@"setMsgCreateTime:");
+
+        if ([localMsg respondsToSelector:setFromSel]) ((void (*)(id, SEL, id))objc_msgSend)(localMsg, setFromSel, from);
+        if ([localMsg respondsToSelector:setToSel]) ((void (*)(id, SEL, id))objc_msgSend)(localMsg, setToSel, to);
+        if ([localMsg respondsToSelector:setStatusSel]) ((void (*)(id, SEL, int))objc_msgSend)(localMsg, setStatusSel, 4);
+        if ([localMsg respondsToSelector:setContentSel]) ((void (*)(id, SEL, id))objc_msgSend)(localMsg, setContentSel, noticeText);
+        if ([localMsg respondsToSelector:setTimeSel]) {
+            int ts = originalMsg ? (int)message_create_time(originalMsg) : (int)[[NSDate date] timeIntervalSince1970];
+            ((void (*)(id, SEL, int))objc_msgSend)(localMsg, setTimeSel, ts);
+        }
+
+        ((void (*)(id, SEL, id, id))objc_msgSend)(service, NSSelectorFromString(@"AddLocalMsg:msgData:"), session, localMsg);
+        NSLog(@"[WechatTools] 已插入本地防撤回提示");
+    } @catch (NSException *e) {
+        NSLog(@"[WechatTools] 插入本地提示失败: %@", e);
+    }
+}
+
 // ============================================================
 // Hook: 拦截撤回消息
 // ============================================================
@@ -91,9 +321,9 @@ static NSDictionary *get_cached_message(int64_t msgId) {
 // 微信 macOS 版中，撤回消息通过 type=10002 的系统消息触发
 // 核心类通常是 MessageService 或 FFProcessReqSvrZZ
 
-static void handle_revoke(NSString *msgContent) {
+static BOOL handle_revoke(NSString *msgContent) {
     @autoreleasepool {
-        if (![msgContent containsString:@"revokemsg"]) return;
+        if (![msgContent containsString:@"revokemsg"]) return NO;
 
         int64_t originalMsgId = extract_new_msg_id(msgContent);
         NSString *session = extract_session(msgContent);
@@ -102,7 +332,8 @@ static void handle_revoke(NSString *msgContent) {
         NSLog(@"[WechatTools] 检测到撤回 - session: %@, msgId: %lld, hint: %@",
               session, originalMsgId, replaceMsg);
 
-        // 从缓存中查找原消息
+        // 优先通过微信内部服务按 session + newmsgid 反查原消息，缓存只作兜底。
+        id originalMsg = query_original_message(session, originalMsgId);
         NSDictionary *cached = get_cached_message(originalMsgId);
 
         RevokedMessage msg = {0};
@@ -110,12 +341,38 @@ static void handle_revoke(NSString *msgContent) {
         msg.chat_id = (char *)[session UTF8String];
         msg.revoke_time = (int64_t)[[NSDate date] timeIntervalSince1970];
 
-        if (cached) {
-            msg.content = (char *)[cached[@"content"] UTF8String];
-            msg.sender = (char *)[cached[@"sender"] UTF8String];
-            msg.sender_name = (char *)[cached[@"senderName"] UTF8String];
-            msg.msg_type = [cached[@"msgType"] intValue];
-            msg.original_time = [cached[@"time"] longLongValue];
+        NSString *sender = nil;
+        NSString *senderName = nil;
+        NSString *content = nil;
+        NSString *chatId = session;
+        int msgType = 1;
+        int64_t originalTime = 0;
+
+        if (originalMsg) {
+            sender = message_sender(originalMsg);
+            senderName = message_sender_name(originalMsg);
+            content = message_real_content(originalMsg);
+            msgType = message_type(originalMsg);
+            originalTime = message_create_time(originalMsg);
+            chatId = message_chat_id(originalMsg, session);
+        } else if (cached) {
+            content = cached[@"content"];
+            sender = cached[@"sender"];
+            senderName = cached[@"senderName"];
+            chatId = cached[@"chatId"] ?: session;
+            msgType = [cached[@"msgType"] intValue];
+            originalTime = [cached[@"time"] longLongValue];
+        }
+
+        if (originalMsg || cached) {
+            NSString *placeholder = originalMsg ? type_placeholder(originalMsg, msgType) : nil;
+            if (!content.length) content = placeholder;
+            msg.chat_id = (char *)[chatId UTF8String];
+            msg.content = (char *)[content UTF8String];
+            msg.sender = (char *)[sender UTF8String];
+            msg.sender_name = (char *)[senderName UTF8String];
+            msg.msg_type = msgType;
+            msg.original_time = originalTime;
         } else {
             // 没有缓存，只能记录撤回提示
             msg.content = (char *)[replaceMsg UTF8String];
@@ -126,11 +383,12 @@ static void handle_revoke(NSString *msgContent) {
         // 存储到数据库
         storage_save(&msg, PLATFORM_MACOS);
 
+        NSString *notice = notice_content(senderName, sender, content, originalMsg ? type_placeholder(originalMsg, msgType) : replaceMsg);
+        add_local_notice(session, originalMsg, notice);
+
         // 发送系统通知
-        const char *name = cached ? [cached[@"senderName"] UTF8String] : "未知";
-        const char *text = cached ? [cached[@"content"] UTF8String] :
-                           [replaceMsg UTF8String];
-        notify_revoked(name, text);
+        notify_revoked([display_sender(senderName, sender) UTF8String], [notice UTF8String]);
+        return YES;
     }
 }
 
@@ -143,6 +401,10 @@ static void handle_revoke(NSString *msgContent) {
 
 typedef void (*AddMsgFunc)(id, SEL, id, id);
 static AddMsgFunc originalAddMsg = NULL;
+typedef void (*OneArgFunc)(id, SEL, id);
+typedef void (*TwoArgFunc)(id, SEL, id, id);
+static OneArgFunc originalRevokeOneArg = NULL;
+static TwoArgFunc originalRevokeTwoArg = NULL;
 
 static void hookedAddMsg(id self, SEL _cmd, id msgData, id extra) {
     @autoreleasepool {
@@ -156,25 +418,17 @@ static void hookedAddMsg(id self, SEL _cmd, id msgData, id extra) {
             int msgType = 1;
 
             // 通过 KVC 尝试获取字段（兼容不同版本）
-            if ([msgData respondsToSelector:@selector(valueForKey:)]) {
-                id mid = [msgData valueForKey:@"m_uiMesLocalID"];
-                if (!mid) mid = [msgData valueForKey:@"m_n64MesLocalID"];
-                if (!mid) mid = [msgData valueForKey:@"messageId"];
-                if (mid) msgId = [mid longLongValue];
+            id mid = safe_value_for_keys(msgData, @[
+                @"m_n64MesSvrID", @"m_n64MesSvrId", @"msgSvrId", @"svrId",
+                @"m_uiMesLocalID", @"m_n64MesLocalID", @"messageId"
+            ]);
+            msgId = int64_from_object(mid, 0);
 
-                content = [msgData valueForKey:@"m_nsContent"];
-                if (!content) content = [msgData valueForKey:@"content"];
-
-                sender = [msgData valueForKey:@"m_nsFromUsr"];
-                if (!sender) sender = [msgData valueForKey:@"fromUser"];
-
-                chatId = [msgData valueForKey:@"m_nsToUsr"];
-                if (!chatId) chatId = [msgData valueForKey:@"toUser"];
-
-                id type = [msgData valueForKey:@"m_uiMessageType"];
-                if (!type) type = [msgData valueForKey:@"messageType"];
-                if (type) msgType = [type intValue];
-            }
+            content = message_real_content(msgData);
+            sender = message_sender(msgData);
+            senderName = message_sender_name(msgData);
+            chatId = message_chat_id(msgData, nil);
+            msgType = message_type(msgData);
 
             // 缓存消息
             if (msgId > 0) {
@@ -182,7 +436,7 @@ static void hookedAddMsg(id self, SEL _cmd, id msgData, id extra) {
             }
 
             // 检查是否是撤回消息 (type 10002)
-            if (msgType == 10002 && content) {
+            if (msgType == 10002 && [content containsString:@"revokemsg"]) {
                 handle_revoke(content);
                 return; // 不调用原方法，阻止撤回
             }
@@ -195,6 +449,28 @@ static void hookedAddMsg(id self, SEL _cmd, id msgData, id extra) {
     if (originalAddMsg) {
         originalAddMsg(self, _cmd, msgData, extra);
     }
+}
+
+static void hookedRevokeOneArg(id self, SEL _cmd, id arg) {
+    NSString *xml = revoke_xml_from_object(arg);
+    if (xml && handle_revoke(xml)) return;
+    if (originalRevokeOneArg) originalRevokeOneArg(self, _cmd, arg);
+}
+
+static void hookedRevokeTwoArg(id self, SEL _cmd, id arg1, id arg2) {
+    NSString *xml = revoke_xml_from_object(arg1) ?: revoke_xml_from_object(arg2);
+    if (xml && handle_revoke(xml)) return;
+    if (originalRevokeTwoArg) originalRevokeTwoArg(self, _cmd, arg1, arg2);
+}
+
+static BOOL install_hook(Class cls, NSString *selName, IMP newImp, IMP *originalOut) {
+    SEL sel = NSSelectorFromString(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    if (originalOut) *originalOut = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+    NSLog(@"[WechatTools] Hook 成功: %@.%@", NSStringFromClass(cls), selName);
+    return YES;
 }
 
 // ============================================================
@@ -215,39 +491,46 @@ static void wechattools_init(void) {
         // 初始化消息缓存
         messageCache = [NSMutableDictionary dictionaryWithCapacity:1000];
 
-        // 尝试 hook 消息处理方法
-        // 微信不同版本类名可能不同，按优先级尝试
-        NSArray *targetClasses = @[
-            @"MessageService",
-            @"CMessageMgr",
-            @"FFProcessReqSvrZZ",
-            @"MASPreLoginMgr"
-        ];
-
-        NSArray *targetSelectors = @[
-            @"AddMsg:msgData:",
-            @"onAddMsg:msgData:",
-            @"addMsg:msgData:",
-            @"MessageReturn:",
-        ];
-
         BOOL hooked = NO;
-        for (NSString *clsName in targetClasses) {
+
+        // 优先 hook 撤回专用入口；这些入口可以拿到 revokemsg XML，再用 newmsgid 反查原消息。
+        NSArray *revokeTargets = @[
+            @[@"FFProcessReqsvrZZ", @"FFToNameFavChatZZ:sessionMsgList:", @"2"],
+            @[@"MessageService", @"FFToNameFavChatZZ:sessionMsgList:", @"2"],
+            @[@"MessageService", @"FFToNameFavChatZZ:", @"1"],
+            @[@"MessageService", @"onRevokeMsg:", @"1"],
+        ];
+
+        for (NSArray *target in revokeTargets) {
+            NSString *clsName = target[0];
+            NSString *selName = target[1];
+            BOOL twoArgs = [target[2] isEqualToString:@"2"];
             Class cls = NSClassFromString(clsName);
             if (!cls) continue;
 
-            for (NSString *selName in targetSelectors) {
-                SEL sel = NSSelectorFromString(selName);
-                Method m = class_getInstanceMethod(cls, sel);
-                if (!m) continue;
+            if (twoArgs) {
+                if (install_hook(cls, selName, (IMP)hookedRevokeTwoArg, (IMP *)&originalRevokeTwoArg)) hooked = YES;
+            } else {
+                if (install_hook(cls, selName, (IMP)hookedRevokeOneArg, (IMP *)&originalRevokeOneArg)) hooked = YES;
+            }
+            if (hooked) break;
+        }
 
-                originalAddMsg = (AddMsgFunc)method_getImplementation(m);
-                method_setImplementation(m, (IMP)hookedAddMsg);
-                NSLog(@"[WechatTools] ✅ Hook 成功: %@.%@", clsName, selName);
+        // 再 hook 通用 AddMsg 入口，用于缓存兜底，以及处理没有专用撤回入口的版本。
+        NSArray *addMsgTargets = @[
+            @[@"MessageService", @"AddMsg:msgData:"],
+            @[@"CMessageMgr", @"AddMsg:msgData:"],
+            @[@"MessageService", @"onAddMsg:msgData:"],
+            @[@"MessageService", @"addMsg:msgData:"],
+        ];
+
+        for (NSArray *target in addMsgTargets) {
+            Class cls = NSClassFromString(target[0]);
+            if (!cls) continue;
+            if (install_hook(cls, target[1], (IMP)hookedAddMsg, (IMP *)&originalAddMsg)) {
                 hooked = YES;
                 break;
             }
-            if (hooked) break;
         }
 
         if (!hooked) {
